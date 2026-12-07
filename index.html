@@ -290,6 +290,8 @@ body.lb-open{overflow:hidden}
   var SUBMIT_MODE = 'endpoint';
   var MAILTO_ADDRESS = 'cmveach@live.com';
   var MIN_NIGHTS = 2;
+  // Fallback if rates.json has no minNightsRules; overridden when that array is present.
+  var MIN_NIGHTS_RULES = [{ start: '2027-06-01', end: '2027-09-01', minNights: 4 }];
   var MAX_GUESTS = 6;
   var MONTHS_AHEAD = 18;
   /* ====================================================== */
@@ -306,6 +308,62 @@ body.lb-open{overflow:hidden}
   function nights(a, b) { return Math.round((parse(b) - parse(a)) / 864e5); }
   function pretty(s) { var d = parse(s); return d.toLocaleDateString(undefined, { weekday: 'short', month: 'short', day: 'numeric', year: 'numeric' }); }
 
+  // Seasonal minimums: rates.json minNightsRules (inclusive nights). Default is MIN_NIGHTS.
+  function minNightsOnNight(night) {
+    var m = MIN_NIGHTS;
+    for (var i = 0; i < MIN_NIGHTS_RULES.length; i++) {
+      var r = MIN_NIGHTS_RULES[i];
+      if (night >= r.start && night <= r.end && r.minNights > m) m = r.minNights;
+    }
+    return m;
+  }
+  function minNightsForStay(a, b) {
+    var m = MIN_NIGHTS;
+    if (!a) return m;
+    var end = b || addDays(a, 1);
+    for (var d = a; d < end; d = addDays(d, 1)) {
+      var n = minNightsOnNight(d);
+      if (n > m) m = n;
+    }
+    return m;
+  }
+  function minNightsFromCheckIn(a) {
+    if (!a) return MIN_NIGHTS;
+    var n = MIN_NIGHTS, guard = 0;
+    while (guard++ < 60) {
+      var required = minNightsForStay(a, addDays(a, n));
+      if (required <= n) return n;
+      n = required;
+    }
+    return n;
+  }
+  function formatRuleRange(r) {
+    var start = parse(r.start), end = parse(r.end);
+    var leftOpts = start.getFullYear() === end.getFullYear() ? { month: 'short', day: 'numeric' } : { month: 'short', day: 'numeric', year: 'numeric' };
+    var left = start.toLocaleDateString('en-US', leftOpts);
+    var right = end.toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' });
+    return left + '–' + right;
+  }
+  function ruleForStay(a, b) {
+    if (!a) return null;
+    var end = b || addDays(a, 1), found = null;
+    for (var d = a; d < end; d = addDays(d, 1)) {
+      for (var i = 0; i < MIN_NIGHTS_RULES.length; i++) {
+        var r = MIN_NIGHTS_RULES[i];
+        if (d >= r.start && d <= r.end && (!found || r.minNights > found.minNights)) found = r;
+      }
+    }
+    return found;
+  }
+  function minNightsMessage(a, b) {
+    var required = b ? minNightsForStay(a, b) : minNightsFromCheckIn(a);
+    var rule = ruleForStay(a, b || (a ? addDays(a, required) : null));
+    if (rule && required > MIN_NIGHTS) {
+      return 'A ' + required + '-night minimum applies for stays that include ' + formatRuleRange(rule) + '.';
+    }
+    return 'Minimum stay is ' + required + ' nights.';
+  }
+
   var todayIso = iso(new Date());
   var bookedNights = {};   // night (yyyy-mm-dd) -> true
   var checkIn = null, checkOut = null, hover = null;
@@ -315,7 +373,7 @@ body.lb-open{overflow:hidden}
   function isBooked(night) { return !!bookedNights[night]; }
   function rangeFree(a, b) { for (var d = a; d < b; d = addDays(d, 1)) if (isBooked(d)) return false; return true; }
   function canCheckIn(d) { return d >= todayIso && !isBooked(d); }
-  function canCheckOut(d) { return checkIn && d > checkIn && nights(checkIn, d) >= MIN_NIGHTS && rangeFree(checkIn, d); }
+  function canCheckOut(d) { return checkIn && d > checkIn && nights(checkIn, d) >= minNightsForStay(checkIn, d) && rangeFree(checkIn, d); }
 
   // --- nightly rates (rates.json, base/direct prices; no markups) ---
   var RATES = null;
@@ -351,7 +409,12 @@ body.lb-open{overflow:hidden}
     if (!RATES || !RATES.nightly) return;
     var vals = Object.keys(RATES.nightly).filter(function (d) { return d >= todayIso; }).map(function (d) { return RATES.nightly[d]; });
     if (!vals.length) return;
-    $('vh-from').textContent = 'From ' + money(Math.min.apply(null, vals)) + '/night · ' + MIN_NIGHTS + '-night minimum';
+    var line = 'From ' + money(Math.min.apply(null, vals)) + '/night · ' + MIN_NIGHTS + '-night minimum';
+    for (var i = 0; i < MIN_NIGHTS_RULES.length; i++) {
+      var r = MIN_NIGHTS_RULES[i];
+      if (r.end >= todayIso) line += ' · ' + r.minNights + '-night minimum ' + formatRuleRange(r);
+    }
+    $('vh-from').textContent = line;
     $('vh-from').hidden = false; $('vh-direct').hidden = false;
   }
 
@@ -398,22 +461,23 @@ body.lb-open{overflow:hidden}
 
   function syncForm() {
     $('vh-in').value = checkIn || ''; $('vh-out').value = checkOut || '';
-    $('vh-in').min = todayIso; $('vh-out').min = checkIn ? addDays(checkIn, MIN_NIGHTS) : todayIso;
+    $('vh-in').min = todayIso; $('vh-out').min = checkIn ? addDays(checkIn, minNightsFromCheckIn(checkIn)) : todayIso;
   }
 
   function pick(d) {
     if (!checkIn || checkOut) {               // start a new selection
       if (!canCheckIn(d)) return;
       checkIn = d; checkOut = null;
-      setStatus('Check-in ' + pretty(d) + ' — now choose your check-out date.');
+      var hint = minNightsFromCheckIn(d) > MIN_NIGHTS ? ' ' + minNightsMessage(d) : '';
+      setStatus('Check-in ' + pretty(d) + ' — now choose your check-out date.' + hint);
     } else if (d === checkIn) {
       checkIn = null; setStatus('');
     } else if (canCheckOut(d)) {
       checkOut = d;
       var n = nights(checkIn, checkOut);
       setStatus(pretty(checkIn) + ' → ' + pretty(checkOut) + ' · ' + n + ' night' + (n > 1 ? 's' : ''));
-    } else if (d > checkIn && nights(checkIn, d) < MIN_NIGHTS && rangeFree(checkIn, d)) {
-      setStatus('Minimum stay is ' + MIN_NIGHTS + ' nights.'); return;
+    } else if (d > checkIn && nights(checkIn, d) < minNightsForStay(checkIn, d) && rangeFree(checkIn, d)) {
+      setStatus(minNightsMessage(checkIn, d)); return;
     } else if (canCheckIn(d)) {               // invalid checkout -> restart from this date
       checkIn = d; checkOut = null;
       setStatus('Those dates include booked nights. Check-in ' + pretty(d) + ' — choose check-out.');
@@ -436,10 +500,10 @@ body.lb-open{overflow:hidden}
     checkIn = a || null; checkOut = null;
     if (a && b) {
       if (canCheckOut(b)) { checkOut = b; setStatus(pretty(a) + ' → ' + pretty(b) + ' · ' + nights(a, b) + ' nights'); }
-      else setStatus('Those dates aren\'t available (or are under the ' + MIN_NIGHTS + '-night minimum).');
+      else setStatus('Those dates aren\'t available (or are under the minimum stay). ' + minNightsMessage(a, b));
     }
     if (checkIn) { view = parse(checkIn); view.setDate(1); }
-    $('vh-out').min = checkIn ? addDays(checkIn, MIN_NIGHTS) : todayIso;
+    $('vh-out').min = checkIn ? addDays(checkIn, minNightsFromCheckIn(checkIn)) : todayIso;
     render();
   }
   $('vh-in').addEventListener('change', fromInputs);
@@ -475,6 +539,11 @@ body.lb-open{overflow:hidden}
     .then(function (r) {
       RATES = r;
       if (typeof r.minNights === 'number' && r.minNights >= 1) MIN_NIGHTS = r.minNights;
+      if (Array.isArray(r.minNightsRules)) {
+        MIN_NIGHTS_RULES = r.minNightsRules.filter(function (rule) {
+          return rule && typeof rule.start === 'string' && typeof rule.end === 'string' && typeof rule.minNights === 'number' && rule.minNights >= 1;
+        }).map(function (rule) { return { start: rule.start, end: rule.end, minNights: rule.minNights }; });
+      }
       renderFrom(); syncForm(); render();
     })
     .catch(function () { /* no prices shown; calendar still works */ });
@@ -488,6 +557,7 @@ body.lb-open{overflow:hidden}
               !/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(data.email) ? 'Please enter a valid email.' :
               !data.checkin || !data.checkout ? 'Please choose check-in and check-out dates.' :
               data.checkout <= data.checkin ? 'Check-out must be after check-in.' :
+              nights(data.checkin, data.checkout) < minNightsForStay(data.checkin, data.checkout) ? minNightsMessage(data.checkin, data.checkout) :
               (Object.keys(bookedNights).length && !rangeFree(data.checkin, data.checkout)) ? 'Those dates include booked nights.' : '';
     if (err) { msg.textContent = err; msg.classList.add('vh-err'); return; }
     if (checkIn === data.checkin && checkOut === data.checkout) { var est = estimateText(); if (est) data.estimate = est; }
